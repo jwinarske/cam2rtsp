@@ -108,6 +108,12 @@ declares the element to use and builds the encode fragment of the pipeline.
 | `x264` | `x264enc` | Software (any host); universal fallback |
 | `v4l2` | `v4l2h264enc` | Raspberry Pi 4 / generic V4L2 stateful encoders |
 | `mpp` | `mpph264enc` | Rockchip (`gstreamer-rockchip`) |
+| `nvenc` | `nvv4l2h264enc` | NVIDIA Jetson (L4T); uploads to NVMM via `nvvidconv` |
+| `vaapi` | `vah264enc` | Intel / AMD VA-API (`va` plugin); uploads via `vapostproc` |
+
+Bitrate units differ per element and are handled in each profile: `x264enc`
+and `vah264enc` take **kbps**, while `v4l2h264enc`, `mpph264enc` and
+`nvv4l2h264enc` take **bps**. `--bitrate` is always given in kbps.
 
 `--encoder auto` probes these in order — **hardware first, `x264` last** — and
 selects the first element that is actually installed, logging its choice:
@@ -122,10 +128,10 @@ per-target rebuild. When an explicit `--encoder` names an element that isn't
 installed, cam2rtsp warns at startup rather than letting it fail later as an
 opaque client-side RTSP error.
 
-**Adding a target** (e.g. Jetson `nvv4l2h264enc`, Intel `vah264enc`, i.MX VPU)
-is a new row in `kEncoders` plus a `stage_*()` builder that emits that
-element's fragment with the correct bitrate unit and keyframe property — no
-changes to the argument parser or server code.
+**Adding a target** (e.g. an i.MX VPU element) is a new row in `kEncoders` plus
+a `stage_*()` builder that emits that element's fragment with the correct
+bitrate unit and keyframe property — no changes to the argument parser or
+server code.
 
 ## Security
 

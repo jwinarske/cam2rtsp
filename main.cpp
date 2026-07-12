@@ -117,11 +117,34 @@ std::string stage_mpp(const Options& o) {
                      o.bitrate_kbps * 1000, o.fps);
 }
 
+// NVIDIA Jetson (L4T). nvvidconv uploads NV12 into NVMM memory for the hardware
+// encoder. Bitrate is bps; iframeinterval is the GOP length in frames;
+// control-rate=1 is constant bitrate. insert-sps-pps re-sends parameter sets so
+// late-joining RTSP clients can start decoding.
+std::string stage_nvenc(const Options& o) {
+  return std::format(
+      "nvvidconv ! video/x-raw(memory:NVMM),format=NV12 ! "
+      "nvv4l2h264enc bitrate={} iframeinterval={} "
+      "control-rate=1 insert-sps-pps=true",
+      o.bitrate_kbps * 1000, o.fps);
+}
+
+// Intel / AMD VA-API via the modern `va` plugin. vapostproc uploads to a VA
+// surface. Unlike the V4L2/MPP/NVENC encoders, vah264enc's bitrate is kbps.
+std::string stage_vaapi(const Options& o) {
+  return std::format(
+      "vapostproc ! "
+      "vah264enc bitrate={} key-int-max={} rate-control=cbr",
+      o.bitrate_kbps, o.fps);
+}
+
 // Probed in this order for `--encoder auto`: hardware encoders first, x264 last
-// as the universal fallback. Adding a target (Jetson nvv4l2h264enc, Intel
-// vah264enc, i.MX …) is a new row plus a stage_*() builder.
+// as the universal fallback. Adding a target is a new row plus a stage_*()
+// builder — no changes to the parser or server.
 const EncoderProfile kEncoders[] = {
     {"mpp", "mpph264enc", stage_mpp},
+    {"nvenc", "nvv4l2h264enc", stage_nvenc},
+    {"vaapi", "vah264enc", stage_vaapi},
     {"v4l2", "v4l2h264enc", stage_v4l2},
     {"x264", "x264enc", stage_x264},
 };
@@ -171,7 +194,8 @@ std::expected<int, std::string> parse_positive(std::string_view s) {
 void usage(std::FILE* f, std::string_view argv0) {
   println(f,
                "usage: {} [--size WxH] [--fps N] [--bitrate KBPS]\n"
-               "          [--encoder auto|x264|v4l2|mpp] [--camera NAME]\n"
+               "          [--encoder auto|x264|v4l2|mpp|nvenc|vaapi]\n"
+               "          [--camera NAME]\n"
                "          [--address IP] [--port N] [--mount /path]\n"
                "          [-h|--help]",
                argv0);
@@ -343,9 +367,13 @@ int main(int argc, char* argv[]) {
   if (opts.encoder_auto) {
     opts.encoder = autodetect_encoder();
     if (!opts.encoder) {
+      std::string tried;
+      for (const auto& p : kEncoders)
+        tried += (tried.empty() ? "" : ", ") + std::string{p.name};
       println(stderr,
               "error: --encoder auto found no installed H.264 encoder "
-              "(tried mpp, v4l2, x264)");
+              "(tried {})",
+              tried);
       return 1;
     }
     println("auto-selected encoder: {} ({})", opts.encoder->name,
