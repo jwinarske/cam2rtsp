@@ -57,7 +57,7 @@ The binary is `build/cam2rtsp`.
 
 ```
 cam2rtsp [--size WxH] [--fps N] [--bitrate KBPS]
-         [--encoder x264|v4l2|mpp] [--camera NAME]
+         [--encoder auto|x264|v4l2|mpp] [--camera NAME]
          [--address IP] [--port N] [--mount /path]
          [-h|--help]
 ```
@@ -67,7 +67,7 @@ cam2rtsp [--size WxH] [--fps N] [--bitrate KBPS]
 | `--size WxH` | `1920x1080` | Capture resolution requested from the sensor (NV12). |
 | `--fps N` | `30` | Frame rate; also sets the H.264 keyframe interval (one IDR/sec). |
 | `--bitrate KBPS` | `4000` | Target bitrate in kbit/s. |
-| `--encoder` | `x264` | `x264`, `v4l2`, or `mpp` (see Dependencies). |
+| `--encoder` | `x264` | `auto`, `x264`, `v4l2`, or `mpp` (see [Hardware encoding](#hardware-encoding)). |
 | `--camera NAME` | first camera | `libcamerasrc` camera-name; list with `cam -l`. |
 | `--address IP` | `0.0.0.0` | Interface to bind. Use `127.0.0.1` to restrict to localhost. |
 | `--port N` | `8554` | RTSP service port. |
@@ -95,6 +95,37 @@ gst-launch-1.0 rtspsrc location=rtsp://<host>:8554/cam protocols=tcp latency=100
 # VLC
 vlc rtsp://<host>:8554/cam
 ```
+
+## Hardware encoding
+
+Different targets expose H.264 encoding through different GStreamer elements,
+each with its own property names and bitrate unit. cam2rtsp models this with a
+small table of encoder *profiles* (see `kEncoders` in `main.cpp`); each profile
+declares the element to use and builds the encode fragment of the pipeline.
+
+| `--encoder` | Element | Target |
+|---|---|---|
+| `x264` | `x264enc` | Software (any host); universal fallback |
+| `v4l2` | `v4l2h264enc` | Raspberry Pi 4 / generic V4L2 stateful encoders |
+| `mpp` | `mpph264enc` | Rockchip (`gstreamer-rockchip`) |
+
+`--encoder auto` probes these in order — **hardware first, `x264` last** — and
+selects the first element that is actually installed, logging its choice:
+
+```
+$ cam2rtsp --encoder auto
+auto-selected encoder: x264 (x264enc)
+```
+
+This makes a single binary do the right thing across a mixed fleet without a
+per-target rebuild. When an explicit `--encoder` names an element that isn't
+installed, cam2rtsp warns at startup rather than letting it fail later as an
+opaque client-side RTSP error.
+
+**Adding a target** (e.g. Jetson `nvv4l2h264enc`, Intel `vah264enc`, i.MX VPU)
+is a new row in `kEncoders` plus a `stage_*()` builder that emits that
+element's fragment with the correct bitrate unit and keyframe property — no
+changes to the argument parser or server code.
 
 ## Security
 

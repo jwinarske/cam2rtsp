@@ -60,20 +60,93 @@ using MainLoop = std::unique_ptr<GMainLoop, GMainLoopDeleter>;
 
 // ----------------------------------------------------------------- options
 
-enum class Encoder { x264, v4l2, mpp };
+struct EncoderProfile;  // encoder table entry; defined below
 
 struct Options {
   int width = 1920;
   int height = 1080;
   int fps = 30;
-  int bitrate_kbps = 4000;  // x264enc "bitrate" property unit
-  Encoder encoder = Encoder::x264;
+  int bitrate_kbps = 4000;  // normalized unit; profiles convert to bps as needed
+  const EncoderProfile* encoder = nullptr;  // resolved after parsing (see main)
+  bool encoder_auto = false;                // --encoder auto: probe at startup
   std::string camera;  // libcamerasrc camera-name; empty = first camera
   std::string address = "0.0.0.0";  // interface to bind; 0.0.0.0 = all
   std::string port = "8554";
   std::string mount = "/cam";
   bool help = false;
 };
+
+// ------------------------------------------------------- encoder profiles
+//
+// Each target SoC exposes H.264 encoding through a different GStreamer element
+// with its own property names and bitrate unit. A profile hides those
+// differences behind a common interface: adding a target is one table row plus
+// a stage_*() builder, and `--encoder auto` picks the first element actually
+// installed on the box.
+
+struct EncoderProfile {
+  std::string_view name;    // --encoder token
+  const char* factory;      // element that must be present (probed for `auto`)
+  std::string (*stage)(const Options&);  // builds the encode fragment
+};
+
+// Universal software fallback: CPU videoconvert + x264. x264enc bitrate is kbps.
+// key-int-max = fps → one IDR per second, matching the reference launch line.
+std::string stage_x264(const Options& o) {
+  return std::format(
+      "videoconvert ! "
+      "x264enc tune=zerolatency speed-preset=ultrafast "
+      "bitrate={} key-int-max={}",
+      o.bitrate_kbps, o.fps);
+}
+
+// Pi 4 / generic V4L2 stateful encoder. Bitrate is bps here.
+std::string stage_v4l2(const Options& o) {
+  return std::format(
+      "v4l2convert ! "
+      "v4l2h264enc extra-controls=\"controls,"
+      "video_bitrate={},h264_i_frame_period={}\" ! "
+      "video/x-h264,level=(string)4",
+      o.bitrate_kbps * 1000, o.fps);
+}
+
+// Rockchip (gstreamer-rockchip). NV12 passes straight through, no videoconvert
+// on the hot path. Bitrate is bps.
+std::string stage_mpp(const Options& o) {
+  return std::format("mpph264enc bps={} gop={} rc-mode=cbr",
+                     o.bitrate_kbps * 1000, o.fps);
+}
+
+// Probed in this order for `--encoder auto`: hardware encoders first, x264 last
+// as the universal fallback. Adding a target (Jetson nvv4l2h264enc, Intel
+// vah264enc, i.MX …) is a new row plus a stage_*() builder.
+const EncoderProfile kEncoders[] = {
+    {"mpp", "mpph264enc", stage_mpp},
+    {"v4l2", "v4l2h264enc", stage_v4l2},
+    {"x264", "x264enc", stage_x264},
+};
+
+const EncoderProfile* find_encoder(std::string_view name) {
+  for (const auto& p : kEncoders)
+    if (p.name == name) return &p;
+  return nullptr;
+}
+
+// True if the profile's GStreamer element is registered on this system.
+bool encoder_available(const EncoderProfile& p) {
+  if (GstElementFactory* f = gst_element_factory_find(p.factory)) {
+    gst_object_unref(f);
+    return true;
+  }
+  return false;
+}
+
+// First installed encoder in table (priority) order, or null if none present.
+const EncoderProfile* autodetect_encoder() {
+  for (const auto& p : kEncoders)
+    if (encoder_available(p)) return &p;
+  return nullptr;
+}
 
 std::expected<int, std::string> parse_int(std::string_view s) {
   int v{};
@@ -98,7 +171,7 @@ std::expected<int, std::string> parse_positive(std::string_view s) {
 void usage(std::FILE* f, std::string_view argv0) {
   println(f,
                "usage: {} [--size WxH] [--fps N] [--bitrate KBPS]\n"
-               "          [--encoder x264|v4l2|mpp] [--camera NAME]\n"
+               "          [--encoder auto|x264|v4l2|mpp] [--camera NAME]\n"
                "          [--address IP] [--port N] [--mount /path]\n"
                "          [-h|--help]",
                argv0);
@@ -139,14 +212,13 @@ std::expected<Options, std::string> parse_args(std::span<char*> args) {
     } else if (a == "--encoder") {
       auto v = next();
       if (!v) return std::unexpected(v.error());
-      if (*v == "x264")
-        o.encoder = Encoder::x264;
-      else if (*v == "v4l2")
-        o.encoder = Encoder::v4l2;
-      else if (*v == "mpp")
-        o.encoder = Encoder::mpp;
-      else
+      if (*v == "auto") {
+        o.encoder_auto = true;
+      } else if (const EncoderProfile* p = find_encoder(*v)) {
+        o.encoder = p;
+      } else {
         return std::unexpected(std::format("unknown encoder '{}'", *v));
+      }
     } else if (a == "--camera") {
       auto v = next();
       if (!v) return std::unexpected(v.error());
@@ -173,32 +245,6 @@ std::expected<Options, std::string> parse_args(std::span<char*> args) {
 
 // ------------------------------------------------------------ launch string
 
-std::string encoder_stage(const Options& o) {
-  switch (o.encoder) {
-    case Encoder::x264:
-      // key-int-max = fps → one IDR per second, matching the reference line.
-      return std::format(
-          "videoconvert ! "
-          "x264enc tune=zerolatency speed-preset=ultrafast "
-          "bitrate={} key-int-max={}",
-          o.bitrate_kbps, o.fps);
-    case Encoder::v4l2:
-      // Pi 4 / generic V4L2 stateful encoder. Bitrate is bps here.
-      return std::format(
-          "v4l2convert ! "
-          "v4l2h264enc extra-controls=\"controls,"
-          "video_bitrate={},h264_i_frame_period={}\" ! "
-          "video/x-h264,level=(string)4",
-          o.bitrate_kbps * 1000, o.fps);
-    case Encoder::mpp:
-      // Rockchip (gstreamer-rockchip). NV12 passes straight through, no
-      // videoconvert on the hot path. Bitrate is bps.
-      return std::format("mpph264enc bps={} gop={} rc-mode=cbr",
-                         o.bitrate_kbps * 1000, o.fps);
-  }
-  return {};  // unreachable
-}
-
 std::string build_launch(const Options& o) {
   const std::string src =
       o.camera.empty()
@@ -213,7 +259,7 @@ std::string build_launch(const Options& o) {
       "{} ! "
       "h264parse config-interval=-1 ! "
       "rtph264pay name=pay0 pt=96 aggregate-mode=zero-latency )",
-      src, o.width, o.height, o.fps, encoder_stage(o));
+      src, o.width, o.height, o.fps, o.encoder->stage(o));
 }
 
 // ------------------------------------------------------------------ server
@@ -279,25 +325,48 @@ gboolean on_session_cleanup(gpointer server) {
 int main(int argc, char* argv[]) {
   gst_init(&argc, &argv);
 
-  const auto opts = parse_args(std::span{argv, static_cast<size_t>(argc)});
-  if (!opts) {
-    println(stderr, "error: {}", opts.error());
+  auto parsed = parse_args(std::span{argv, static_cast<size_t>(argc)});
+  if (!parsed) {
+    println(stderr, "error: {}", parsed.error());
     usage(stderr, argv[0]);
     return 1;
   }
-  if (opts->help) {
+  if (parsed->help) {
     usage(stdout, argv[0]);
     return 0;
   }
+  Options opts = std::move(*parsed);
 
-  const std::string launch = build_launch(*opts);
+  // Resolve the encoder now that gst_init has registered the plugins: probe for
+  // --encoder auto, otherwise default to x264 and warn if the chosen element is
+  // missing (which would otherwise surface only as a client-side RTSP 5xx).
+  if (opts.encoder_auto) {
+    opts.encoder = autodetect_encoder();
+    if (!opts.encoder) {
+      println(stderr,
+              "error: --encoder auto found no installed H.264 encoder "
+              "(tried mpp, v4l2, x264)");
+      return 1;
+    }
+    println("auto-selected encoder: {} ({})", opts.encoder->name,
+            opts.encoder->factory);
+  } else {
+    if (!opts.encoder) opts.encoder = find_encoder("x264");
+    if (!encoder_available(*opts.encoder))
+      println(stderr,
+              "warning: encoder element '{}' not found; the pipeline will "
+              "likely fail to start",
+              opts.encoder->factory);
+  }
+
+  const std::string launch = build_launch(opts);
   println("pipeline: {}", launch);
 
   MainLoop loop{g_main_loop_new(nullptr, FALSE)};
 
   GRef<GstRTSPServer> server{gst_rtsp_server_new()};
-  gst_rtsp_server_set_address(server.get(), opts->address.c_str());
-  gst_rtsp_server_set_service(server.get(), opts->port.c_str());
+  gst_rtsp_server_set_address(server.get(), opts.address.c_str());
+  gst_rtsp_server_set_service(server.get(), opts.port.c_str());
 
   GstRTSPMediaFactory* factory = gst_rtsp_media_factory_new();
   gst_rtsp_media_factory_set_launch(factory, launch.c_str());
@@ -312,13 +381,13 @@ int main(int argc, char* argv[]) {
     GRef<GstRTSPMountPoints> mounts{
         gst_rtsp_server_get_mount_points(server.get())};
     // mount points takes ownership of the factory.
-    gst_rtsp_mount_points_add_factory(mounts.get(), opts->mount.c_str(),
+    gst_rtsp_mount_points_add_factory(mounts.get(), opts.mount.c_str(),
                                       factory);
   }
 
   if (gst_rtsp_server_attach(server.get(), nullptr) == 0) {
     println(stderr, "error: failed to attach RTSP server on port {}",
-                 opts->port);
+                 opts.port);
     return 1;
   }
 
@@ -326,7 +395,7 @@ int main(int argc, char* argv[]) {
   g_unix_signal_add(SIGTERM, on_signal, loop.get());
   g_timeout_add_seconds(10, on_session_cleanup, server.get());
 
-  println("serving rtsp://{}:{}{}", opts->address, opts->port, opts->mount);
+  println("serving rtsp://{}:{}{}", opts.address, opts.port, opts.mount);
   g_main_loop_run(loop.get());
   return 0;
 }
