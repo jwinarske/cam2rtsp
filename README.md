@@ -108,22 +108,34 @@ supports:
 ./build/cam2rtsp --list-modes --camera NAME   # a specific camera
 ```
 
-It prints the camera's advertised capture sizes and framerates (queried from
-the libcamera device provider) and the resolved encoder's valid `--bitrate`
-range in kbps, then exits:
+It prints the camera's supported sizes — each annotated with the framerates
+valid at that size — and the resolved encoder's valid `--bitrate` range in kbps,
+then exits:
 
 ```
-camera: /base/soc/i2c0mux/.../imx219@10
-  sizes (--size WxH):
-    640x480
-    1280x720
-    1920x1080
-    ...
-  framerates (--fps): { (fraction)60/1, (fraction)30/1, (fraction)15/1 }
+camera: \_SB_.PCI0.../046d:0944
+  sizes (--size WxH) @ framerates (--fps), from V4L2 /dev/video0 (MX Brio):
+    1280x720   @  60, 30, 24, 20, 15, 10, 7.5, 5
+    1920x1080  @  60, 30, 24, 20, 15, 10, 7.5, 5
+    2560x1440  @  30, 24, 20, 15, 10, 7.5, 5
+    3840x2160  @  15, 10, 7.5, 5
 
 encoder: vaapi (vah264enc)
   --bitrate range: 0..2048000 kbps
 ```
+
+Note how larger sizes cap at lower framerates — the kind of per-size detail you
+need before picking `--size`/`--fps`.
+
+**Where the framerates come from.** libcamera does not carry framerate in its
+GStreamer caps, and (for UVC cameras) does not populate its `FrameDurationLimits`
+control either. But libcamera's `uvcvideo` pipeline handler reads intervals
+straight from the V4L2 capture node — so cam2rtsp queries that same origin
+(`VIDIOC_ENUM_FRAMEINTERVALS`, raw formats only; MJPEG rates are excluded as
+they overstate what the sensor delivers uncompressed). For **CSI sensors** the
+capture node has no discrete intervals — framerate is a continuous range on the
+sensor subdev — so `--list-modes` prints sizes only, with a note to pass `--fps`
+(which the sensor clamps).
 
 ## Hardware encoding
 

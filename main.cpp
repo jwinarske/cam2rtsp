@@ -18,10 +18,19 @@
 #include <gst/rtsp-server/rtsp-server.h>
 #include <glib-unix.h>
 
+#include <fcntl.h>
+#include <linux/videodev2.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
 #include <charconv>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <expected>
 #include <format>
+#include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <span>
@@ -356,11 +365,89 @@ gboolean on_session_cleanup(gpointer server) {
 
 // ------------------------------------------------------------- capabilities
 
-// --list-modes: print the capture modes the camera advertises and the resolved
-// encoder's valid --bitrate range, then exit. A quick capability probe when
-// bringing up a new sensor or target.
-// Collect the distinct sizes (and a representative framerate list) a libcamera
-// GstDevice advertises. Sizes come deduped and numerically sorted.
+using SizeFps = std::map<std::pair<int, int>, std::string>;
+
+// Query the V4L2 capture node for per-size framerates. libcamera does not carry
+// framerate in its caps or (for UVC) its FrameDurationLimits control, but its
+// uvcvideo pipeline handler reads intervals straight from the V4L2 node via
+// VIDIOC_ENUM_FRAMEINTERVALS — so we go to that same origin. Only raw
+// (uncompressed) formats are consulted: MJPEG often advertises higher rates
+// than the sensor delivers uncompressed, which is not what our NV12 pipeline
+// gets. Returns the node label used (e.g. "/dev/video0 (MX Brio)"), or empty if
+// no capture node exposed discrete intervals (typical for CSI sensors, whose
+// timing lives on the sensor subdev rather than the capture node).
+std::string query_v4l2_framerates(SizeFps& out) {
+  for (int n = 0; n < 64; ++n) {
+    const std::string path = std::format("/dev/video{}", n);
+    const int fd = ::open(path.c_str(), O_RDWR | O_NONBLOCK);
+    if (fd < 0) continue;
+
+    v4l2_capability cap{};
+    if (::ioctl(fd, VIDIOC_QUERYCAP, &cap) < 0) {
+      ::close(fd);
+      continue;
+    }
+    const std::uint32_t dcaps = (cap.capabilities & V4L2_CAP_DEVICE_CAPS)
+                                    ? cap.device_caps
+                                    : cap.capabilities;
+    if (!(dcaps &
+          (V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_CAPTURE_MPLANE))) {
+      ::close(fd);
+      continue;
+    }
+
+    // size -> framerates present at that size, unioned across raw formats.
+    std::map<std::pair<int, int>, std::set<double, std::greater<double>>> fps;
+    v4l2_fmtdesc fmt{};
+    fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    for (fmt.index = 0; ::ioctl(fd, VIDIOC_ENUM_FMT, &fmt) == 0; ++fmt.index) {
+      if (fmt.flags & V4L2_FMT_FLAG_COMPRESSED) continue;  // skip MJPEG/H264
+      v4l2_frmsizeenum fs{};
+      fs.pixel_format = fmt.pixelformat;
+      for (fs.index = 0; ::ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fs) == 0;
+           ++fs.index) {
+        if (fs.type != V4L2_FRMSIZE_TYPE_DISCRETE) continue;
+        const int w = fs.discrete.width, h = fs.discrete.height;
+        v4l2_frmivalenum iv{};
+        iv.pixel_format = fmt.pixelformat;
+        iv.width = w;
+        iv.height = h;
+        for (iv.index = 0; ::ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &iv) == 0;
+             ++iv.index) {
+          // Interval is seconds/frame (numerator/denominator); fps inverts it.
+          if (iv.type == V4L2_FRMIVAL_TYPE_DISCRETE) {
+            if (iv.discrete.numerator)
+              fps[{w, h}].insert(static_cast<double>(iv.discrete.denominator) /
+                                 iv.discrete.numerator);
+          } else if (iv.stepwise.min.numerator && iv.stepwise.max.numerator) {
+            fps[{w, h}].insert(static_cast<double>(iv.stepwise.min.denominator) /
+                               iv.stepwise.min.numerator);  // fastest
+            fps[{w, h}].insert(static_cast<double>(iv.stepwise.max.denominator) /
+                               iv.stepwise.max.numerator);  // slowest
+            break;
+          }
+        }
+      }
+    }
+    ::close(fd);
+
+    if (!fps.empty()) {
+      for (const auto& [size, rates] : fps) {
+        std::string s;
+        for (double f : rates)
+          s += (s.empty() ? "" : ", ") + std::format("{:g}", f);
+        out[size] = s;
+      }
+      return std::format("{} ({})", path,
+                         reinterpret_cast<const char*>(cap.card));
+    }
+  }
+  return {};
+}
+
+// Print each distinct size the libcamera GstDevice advertises, annotated with
+// the framerates valid at that size (from the V4L2 origin). Sizes come deduped
+// and numerically sorted.
 void print_camera_modes(GstDevice* dev) {
   // GstCaps is a GstMiniObject, not a GObject — unref with gst_caps_unref.
   GstCaps* caps = gst_device_get_caps(dev);
@@ -369,27 +456,32 @@ void print_camera_modes(GstDevice* dev) {
     return;
   }
   std::set<std::pair<int, int>> sizes;
-  std::string framerates;
   for (guint i = 0; i < gst_caps_get_size(caps); ++i) {
     GstStructure* s = gst_caps_get_structure(caps, i);
     gint w = 0, h = 0;
-    if (!gst_structure_get_int(s, "width", &w) ||
-        !gst_structure_get_int(s, "height", &h))
-      continue;
-    sizes.emplace(w, h);
-    if (framerates.empty()) {
-      if (const GValue* fr = gst_structure_get_value(s, "framerate")) {
-        gchar* fs = gst_value_serialize(fr);
-        framerates = fs;
-        g_free(fs);
-      }
-    }
+    if (gst_structure_get_int(s, "width", &w) &&
+        gst_structure_get_int(s, "height", &h))
+      sizes.emplace(w, h);
   }
   gst_caps_unref(caps);
-  println("  sizes (--size WxH):");
-  for (const auto& [w, h] : sizes) println("    {}x{}", w, h);
-  if (!framerates.empty())
-    println("  framerates (--fps): {}", framerates);
+
+  SizeFps v4l2fps;
+  const std::string node = query_v4l2_framerates(v4l2fps);
+
+  if (node.empty())
+    println("  sizes (--size WxH):");
+  else
+    println("  sizes (--size WxH) @ framerates (--fps), from V4L2 {}:", node);
+  for (const auto& [w, h] : sizes) {
+    if (auto it = v4l2fps.find({w, h}); it != v4l2fps.end())
+      println("    {}x{}  @  {}", w, h, it->second);
+    else
+      println("    {}x{}", w, h);
+  }
+  if (node.empty())
+    println(
+        "  (framerates not exposed by libcamera here; pass --fps and the "
+        "sensor clamps it. CSI sensors report a continuous range only.)");
 }
 
 int list_modes(const Options& o) {
