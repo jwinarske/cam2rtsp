@@ -23,9 +23,11 @@
 #include <expected>
 #include <format>
 #include <memory>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace {
 
@@ -74,6 +76,7 @@ struct Options {
   std::string port = "8554";
   std::string mount = "/cam";
   bool help = false;
+  bool list_modes = false;  // --list-modes: probe camera + encoder, then exit
 };
 
 // ------------------------------------------------------- encoder profiles
@@ -88,6 +91,9 @@ struct EncoderProfile {
   std::string_view name;    // --encoder token
   const char* factory;      // element that must be present (probed for `auto`)
   std::string (*stage)(const Options&);  // builds the encode fragment
+  const char* bitrate_prop; // element property holding the bitrate, for
+                            // --list-modes; null if set via a V4L2 control
+  const char* bitrate_unit; // "kbps" or "bps" — the unit of bitrate_prop
 };
 
 // Universal software fallback: CPU videoconvert + x264. x264enc bitrate is kbps.
@@ -142,11 +148,11 @@ std::string stage_vaapi(const Options& o) {
 // as the universal fallback. Adding a target is a new row plus a stage_*()
 // builder — no changes to the parser or server.
 const EncoderProfile kEncoders[] = {
-    {"mpp", "mpph264enc", stage_mpp},
-    {"nvenc", "nvv4l2h264enc", stage_nvenc},
-    {"vaapi", "vah264enc", stage_vaapi},
-    {"v4l2", "v4l2h264enc", stage_v4l2},
-    {"x264", "x264enc", stage_x264},
+    {"mpp", "mpph264enc", stage_mpp, "bps", "bps"},
+    {"nvenc", "nvv4l2h264enc", stage_nvenc, "bitrate", "bps"},
+    {"vaapi", "vah264enc", stage_vaapi, "bitrate", "kbps"},
+    {"v4l2", "v4l2h264enc", stage_v4l2, nullptr, "bps"},
+    {"x264", "x264enc", stage_x264, "bitrate", "kbps"},
 };
 
 const EncoderProfile* find_encoder(std::string_view name) {
@@ -197,7 +203,7 @@ void usage(std::FILE* f, std::string_view argv0) {
                "          [--encoder auto|x264|v4l2|mpp|nvenc|vaapi]\n"
                "          [--camera NAME]\n"
                "          [--address IP] [--port N] [--mount /path]\n"
-               "          [-h|--help]",
+               "          [--list-modes] [-h|--help]",
                argv0);
 }
 
@@ -213,6 +219,10 @@ std::expected<Options, std::string> parse_args(std::span<char*> args) {
     if (a == "-h" || a == "--help") {
       o.help = true;
       return o;
+    }
+    if (a == "--list-modes") {
+      o.list_modes = true;
+      continue;
     }
     if (a == "--size") {
       auto v = next();
@@ -344,6 +354,110 @@ gboolean on_session_cleanup(gpointer server) {
   return G_SOURCE_CONTINUE;
 }
 
+// ------------------------------------------------------------- capabilities
+
+// --list-modes: print the capture modes the camera advertises and the resolved
+// encoder's valid --bitrate range, then exit. A quick capability probe when
+// bringing up a new sensor or target.
+// Collect the distinct sizes (and a representative framerate list) a libcamera
+// GstDevice advertises. Sizes come deduped and numerically sorted.
+void print_camera_modes(GstDevice* dev) {
+  // GstCaps is a GstMiniObject, not a GObject — unref with gst_caps_unref.
+  GstCaps* caps = gst_device_get_caps(dev);
+  if (!caps) {
+    println("  (no caps advertised)");
+    return;
+  }
+  std::set<std::pair<int, int>> sizes;
+  std::string framerates;
+  for (guint i = 0; i < gst_caps_get_size(caps); ++i) {
+    GstStructure* s = gst_caps_get_structure(caps, i);
+    gint w = 0, h = 0;
+    if (!gst_structure_get_int(s, "width", &w) ||
+        !gst_structure_get_int(s, "height", &h))
+      continue;
+    sizes.emplace(w, h);
+    if (framerates.empty()) {
+      if (const GValue* fr = gst_structure_get_value(s, "framerate")) {
+        gchar* fs = gst_value_serialize(fr);
+        framerates = fs;
+        g_free(fs);
+      }
+    }
+  }
+  gst_caps_unref(caps);
+  println("  sizes (--size WxH):");
+  for (const auto& [w, h] : sizes) println("    {}x{}", w, h);
+  if (!framerates.empty())
+    println("  framerates (--fps): {}", framerates);
+}
+
+int list_modes(const Options& o) {
+  // The libcamera *device provider* reports concrete sensor modes with real
+  // resolutions; the libcamerasrc element pad only exposes template caps until
+  // it negotiates, so query the provider directly.
+  GstDeviceProvider* provider =
+      gst_device_provider_factory_get_by_name("libcameraprovider");
+  if (!provider) {
+    println(stderr, "error: libcamera device provider not available");
+    return 1;
+  }
+  GList* devices = gst_device_provider_get_devices(provider);
+  bool matched = false;
+  for (GList* l = devices; l; l = l->next) {
+    GstDevice* dev = GST_DEVICE(l->data);
+    gchar* name = gst_device_get_display_name(dev);
+    if (o.camera.empty() || o.camera == name) {
+      matched = true;
+      println("camera: {}", name);
+      print_camera_modes(dev);
+    }
+    g_free(name);
+  }
+  g_list_free_full(devices, gst_object_unref);
+  gst_object_unref(provider);
+  if (!matched) {
+    println(stderr, "error: no libcamera camera{} found",
+            o.camera.empty() ? std::string{}
+                             : std::format(" named '{}'", o.camera));
+    return 1;
+  }
+
+  // Encoder bitrate range, reported in kbps (the unit --bitrate expects).
+  println("");
+  println("encoder: {} ({})", o.encoder->name, o.encoder->factory);
+  GRef<GstElement> enc{gst_element_factory_make(o.encoder->factory, nullptr)};
+  if (!enc) {
+    println("  (element not installed here — cannot query bitrate range)");
+    return 0;
+  }
+  if (!o.encoder->bitrate_prop) {
+    println("  bitrate: set via V4L2 extra-controls (no static range)");
+    return 0;
+  }
+  GParamSpec* ps = g_object_class_find_property(G_OBJECT_GET_CLASS(enc.get()),
+                                                o.encoder->bitrate_prop);
+  if (!ps) {
+    println("  bitrate: property '{}' not found", o.encoder->bitrate_prop);
+    return 0;
+  }
+  const bool bps = std::string_view{o.encoder->bitrate_unit} == "bps";
+  auto kbps = [bps](gint64 v) { return bps ? v / 1000 : v; };
+  if (G_IS_PARAM_SPEC_UINT(ps)) {
+    GParamSpecUInt* u = G_PARAM_SPEC_UINT(ps);
+    println("  --bitrate range: {}..{} kbps", kbps(u->minimum),
+            kbps(u->maximum));
+  } else if (G_IS_PARAM_SPEC_INT(ps)) {
+    GParamSpecInt* n = G_PARAM_SPEC_INT(ps);
+    println("  --bitrate range: {}..{} kbps", kbps(n->minimum),
+            kbps(n->maximum));
+  } else {
+    println("  bitrate: property '{}' has an unexpected type",
+            o.encoder->bitrate_prop);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -386,6 +500,8 @@ int main(int argc, char* argv[]) {
               "likely fail to start",
               opts.encoder->factory);
   }
+
+  if (opts.list_modes) return list_modes(opts);
 
   const std::string launch = build_launch(opts);
   println("pipeline: {}", launch);

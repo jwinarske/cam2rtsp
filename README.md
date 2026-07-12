@@ -57,9 +57,9 @@ The binary is `build/cam2rtsp`.
 
 ```
 cam2rtsp [--size WxH] [--fps N] [--bitrate KBPS]
-         [--encoder auto|x264|v4l2|mpp] [--camera NAME]
+         [--encoder auto|x264|v4l2|mpp|nvenc|vaapi] [--camera NAME]
          [--address IP] [--port N] [--mount /path]
-         [-h|--help]
+         [--list-modes] [-h|--help]
 ```
 
 | Option | Default | Notes |
@@ -72,6 +72,7 @@ cam2rtsp [--size WxH] [--fps N] [--bitrate KBPS]
 | `--address IP` | `0.0.0.0` | Interface to bind. Use `127.0.0.1` to restrict to localhost. |
 | `--port N` | `8554` | RTSP service port. |
 | `--mount /path` | `/cam` | Stream mount point (a leading `/` is added if omitted). |
+| `--list-modes` | — | Print the camera's supported sizes/framerates and the encoder's bitrate range, then exit (see [Querying capabilities](#querying-capabilities)). |
 
 `--size`, `--fps` and `--bitrate` must be positive.
 
@@ -94,6 +95,34 @@ gst-launch-1.0 rtspsrc location=rtsp://<host>:8554/cam protocols=tcp latency=100
 
 # VLC
 vlc rtsp://<host>:8554/cam
+```
+
+## Querying capabilities
+
+Before choosing `--size`, `--fps` and `--bitrate`, ask the target what it
+supports:
+
+```sh
+./build/cam2rtsp --list-modes                 # default camera + default encoder
+./build/cam2rtsp --list-modes --encoder vaapi # bitrate range for a specific encoder
+./build/cam2rtsp --list-modes --camera NAME   # a specific camera
+```
+
+It prints the camera's advertised capture sizes and framerates (queried from
+the libcamera device provider) and the resolved encoder's valid `--bitrate`
+range in kbps, then exits:
+
+```
+camera: /base/soc/i2c0mux/.../imx219@10
+  sizes (--size WxH):
+    640x480
+    1280x720
+    1920x1080
+    ...
+  framerates (--fps): { (fraction)60/1, (fraction)30/1, (fraction)15/1 }
+
+encoder: vaapi (vah264enc)
+  --bitrate range: 0..2048000 kbps
 ```
 
 ## Hardware encoding
