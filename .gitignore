@@ -1,0 +1,11 @@
+# CMake build tree
+/build/
+build*/
+
+# clangd
+/.cache/
+compile_commands.json
+
+# Editor cruft
+*.swp
+*~
