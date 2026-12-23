@@ -59,7 +59,7 @@ The binary is `build/cam2rtsp`.
 cam2rtsp [--size WxH] [--fps N] [--bitrate KBPS]
          [--encoder auto|x264|v4l2|mpp|nvenc|vaapi] [--camera NAME]
          [--address IP] [--port N] [--mount /path]
-         [--list-modes] [-h|--help]
+         [--list-modes] [--no-camera-check] [-h|--help]
 ```
 
 | Option | Default | Notes |
@@ -73,6 +73,7 @@ cam2rtsp [--size WxH] [--fps N] [--bitrate KBPS]
 | `--port N` | `8554` | RTSP service port. |
 | `--mount /path` | `/cam` | Stream mount point (a leading `/` is added if omitted). |
 | `--list-modes` | — | Print the camera's supported sizes/framerates and the encoder's bitrate range, then exit (see [Querying capabilities](#querying-capabilities)). |
+| `--no-camera-check` | — | Skip the test frame taken at startup (see [Camera check](#camera-check)). |
 
 `--size`, `--fps` and `--bitrate` must be positive.
 
@@ -136,6 +137,21 @@ they overstate what the sensor delivers uncompressed). For **CSI sensors** the
 capture node has no discrete intervals — framerate is a continuous range on the
 sensor subdev — so `--list-modes` prints sizes only, with a note to pass `--fps`
 (which the sensor clamps).
+
+## Camera check
+
+Before it serves, cam2rtsp asks the camera for one frame at the size and rate
+given, and exits with an error if none arrives within 5 seconds. Some cameras
+accept a size and then deliver nothing, with no error; the server would start
+and answer every client with `503 Service Unavailable`.
+
+```
+error: the camera did not deliver 1280x720 at 30 fps: no frame in 5 s
+  --list-modes shows the sizes it offers; --no-camera-check serves anyway
+```
+
+`--no-camera-check` skips this, for a camera that is attached later. A stream
+that then fails to start is reported when a client asks for it.
 
 ## Hardware encoding
 

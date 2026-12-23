@@ -86,6 +86,7 @@ struct Options {
   std::string mount = "/cam";
   bool help = false;
   bool list_modes = false;  // --list-modes: probe camera + encoder, then exit
+  bool camera_check = true;  // --no-camera-check: serve without a test frame
 };
 
 // ------------------------------------------------------- encoder profiles
@@ -212,7 +213,7 @@ void usage(std::FILE* f, std::string_view argv0) {
                "          [--encoder auto|x264|v4l2|mpp|nvenc|vaapi]\n"
                "          [--camera NAME]\n"
                "          [--address IP] [--port N] [--mount /path]\n"
-               "          [--list-modes] [-h|--help]",
+               "          [--list-modes] [--no-camera-check] [-h|--help]",
                argv0);
 }
 
@@ -231,6 +232,10 @@ std::expected<Options, std::string> parse_args(std::span<char*> args) {
     }
     if (a == "--list-modes") {
       o.list_modes = true;
+      continue;
+    }
+    if (a == "--no-camera-check") {
+      o.camera_check = false;
       continue;
     }
     if (a == "--size") {
@@ -288,21 +293,70 @@ std::expected<Options, std::string> parse_args(std::span<char*> args) {
 
 // ------------------------------------------------------------ launch string
 
-std::string build_launch(const Options& o) {
+// The camera and the frames asked of it; what the encoder is fed.
+std::string capture_stage(const Options& o) {
   const std::string src =
       o.camera.empty()
           ? std::string{"libcamerasrc"}
           : std::format("libcamerasrc camera-name=\"{}\"", o.camera);
+  return std::format(
+      "{} ! video/x-raw,width={},height={},framerate={}/1,format=NV12", src,
+      o.width, o.height, o.fps);
+}
 
+std::string build_launch(const Options& o) {
   // config-interval=-1: SPS/PPS re-sent with every IDR, so late-joining RTSP
   // clients (and any downstream hardware decoder) always get parameter sets.
   return std::format(
       "( {} ! "
-      "video/x-raw,width={},height={},framerate={}/1,format=NV12 ! "
       "{} ! "
       "h264parse config-interval=-1 ! "
       "rtph264pay name=pay0 pt=96 aggregate-mode=zero-latency )",
-      src, o.width, o.height, o.fps, o.encoder->stage(o));
+      capture_stage(o), o.encoder->stage(o));
+}
+
+// ------------------------------------------------------------ camera check
+
+// How long the camera has to deliver its first frame.
+constexpr int kCameraCheckSeconds = 5;
+
+// Asks the camera for one frame as the stream will. Some cameras accept a
+// size and then deliver nothing, with no error (a UVC webcam at a size its
+// USB link cannot carry, for one). The server would start, and answer every
+// client with 503 once the media gave up waiting for a frame.
+std::expected<void, std::string> check_camera(const Options& o) {
+  GError* err = nullptr;
+  GRef<GstElement> pipeline{gst_parse_launch(
+      std::format("{} ! fakesink num-buffers=1 sync=false", capture_stage(o))
+          .c_str(),
+      &err)};
+  if (!pipeline || err) {
+    std::string why = err ? err->message : "no pipeline";
+    g_clear_error(&err);
+    return std::unexpected(std::move(why));
+  }
+  GRef<GstBus> bus{gst_element_get_bus(pipeline.get())};
+  gst_element_set_state(pipeline.get(), GST_STATE_PLAYING);
+  // The sink posts EOS after its one frame.
+  GstMessage* msg = gst_bus_timed_pop_filtered(
+      bus.get(), kCameraCheckSeconds * GST_SECOND,
+      static_cast<GstMessageType>(GST_MESSAGE_EOS | GST_MESSAGE_ERROR));
+  std::expected<void, std::string> result;
+  if (!msg) {
+    result = std::unexpected(
+        std::format("no frame in {} s", kCameraCheckSeconds));
+  } else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
+    gchar* dbg = nullptr;
+    gst_message_parse_error(msg, &err, &dbg);
+    result = std::unexpected(std::format("{}: {}", GST_OBJECT_NAME(msg->src),
+                                         err->message));
+    g_clear_error(&err);
+    g_free(dbg);
+  }
+  if (msg) gst_message_unref(msg);
+  // Releases the camera for the stream's own pipeline.
+  gst_element_set_state(pipeline.get(), GST_STATE_NULL);
+  return result;
 }
 
 // ------------------------------------------------------------------ server
@@ -334,6 +388,23 @@ gboolean on_bus_message(GstBus*, GstMessage* msg, gpointer) {
   return G_SOURCE_CONTINUE;
 }
 
+// A media that never gets its first frame gives up (after 20 s by default)
+// and the client is answered 503, with nothing on the bus to log. The media
+// is then unprepared without ever having been prepared: say so.
+constexpr char kPreparedKey[] = "cam2rtsp-prepared";
+
+void on_media_prepared(GstRTSPMedia* media, gpointer) {
+  g_object_set_data(G_OBJECT(media), kPreparedKey, GINT_TO_POINTER(1));
+}
+
+void on_media_unprepared(GstRTSPMedia* media, gpointer) {
+  if (g_object_get_data(G_OBJECT(media), kPreparedKey) != nullptr) return;
+  println(stderr,
+          "error: the stream did not start, and the client was refused "
+          "(503): no frame from the camera, or the encoder failed. "
+          "--list-modes shows what the camera offers");
+}
+
 // Keep the shared media alive (and the camera warm) across client churn:
 // no suspend on pause, no teardown on EOS from a departing client.
 void on_media_configure(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer) {
@@ -347,6 +418,9 @@ void on_media_configure(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer) {
     GRef<GstBus> bus{gst_element_get_bus(element.get())};
     if (bus) gst_bus_add_watch(bus.get(), on_bus_message, nullptr);
   }
+  g_signal_connect(media, "prepared", G_CALLBACK(on_media_prepared), nullptr);
+  g_signal_connect(media, "unprepared", G_CALLBACK(on_media_unprepared),
+                   nullptr);
 }
 
 gboolean on_signal(gpointer loop) {
@@ -594,6 +668,17 @@ int main(int argc, char* argv[]) {
   }
 
   if (opts.list_modes) return list_modes(opts);
+
+  if (opts.camera_check) {
+    if (const auto ok = check_camera(opts); !ok) {
+      println(stderr,
+              "error: the camera did not deliver {}x{} at {} fps: {}\n"
+              "  --list-modes shows the sizes it offers; --no-camera-check "
+              "serves anyway",
+              opts.width, opts.height, opts.fps, ok.error());
+      return 1;
+    }
+  }
 
   const std::string launch = build_launch(opts);
   println("pipeline: {}", launch);
