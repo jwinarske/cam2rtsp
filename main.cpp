@@ -397,17 +397,21 @@ void on_media_prepared(GstRTSPMedia* media, gpointer) {
   g_object_set_data(G_OBJECT(media), kPreparedKey, GINT_TO_POINTER(1));
 }
 
-void on_media_unprepared(GstRTSPMedia* media, gpointer) {
+void on_media_unprepared(GstRTSPMedia* media, gpointer data) {
   if (g_object_get_data(G_OBJECT(media), kPreparedKey) != nullptr) return;
+  const auto* o = static_cast<const Options*>(data);
   println(stderr,
-          "error: the stream did not start, and the client was refused "
-          "(503): no frame from the camera, or the encoder failed. "
-          "--list-modes shows what the camera offers");
+          "error: the stream did not start at {}x{} and {} fps, and the "
+          "client was refused (503): no frame from the camera, or the "
+          "encoder failed. --list-modes shows what the camera offers",
+          o->width, o->height, o->fps);
 }
 
 // Keep the shared media alive (and the camera warm) across client churn:
 // no suspend on pause, no teardown on EOS from a departing client.
-void on_media_configure(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer) {
+void on_media_configure(GstRTSPMediaFactory*,
+                        GstRTSPMedia* media,
+                        gpointer options) {
   gst_rtsp_media_set_suspend_mode(media, GST_RTSP_SUSPEND_MODE_NONE);
   gst_rtsp_media_set_reusable(media, TRUE);
   gst_rtsp_media_set_shared(media, TRUE);
@@ -420,7 +424,7 @@ void on_media_configure(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer) {
   }
   g_signal_connect(media, "prepared", G_CALLBACK(on_media_prepared), nullptr);
   g_signal_connect(media, "unprepared", G_CALLBACK(on_media_unprepared),
-                   nullptr);
+                   options);
 }
 
 gboolean on_signal(gpointer loop) {
@@ -695,8 +699,9 @@ int main(int argc, char* argv[]) {
   gst_rtsp_media_factory_set_shared(factory, TRUE);
   gst_rtsp_media_factory_set_latency(factory, 0);
   gst_rtsp_media_factory_set_enable_rtcp(factory, TRUE);
+  // opts outlives the main loop, and so every media.
   g_signal_connect(factory, "media-configure",
-                   G_CALLBACK(on_media_configure), nullptr);
+                   G_CALLBACK(on_media_configure), &opts);
 
   {
     GRef<GstRTSPMountPoints> mounts{
